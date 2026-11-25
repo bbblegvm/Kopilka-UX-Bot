@@ -41,7 +41,7 @@ REMIND_TIME = os.getenv("REMIND_TIME", "10:00")  # во сколько прих�
 REMIND_WINDOW_MIN = int(os.getenv("REMIND_WINDOW_MIN", "180"))  # сколько минут после REMIND_TIME ещё можно отправить
 COINS_PER_TOPUP = int(os.getenv("COINS_PER_TOPUP", "50"))  # монет за пополнение (не чаще раза в день)
 CURRENCY = os.getenv("CURRENCY", "₽")
-DB_PATH = os.getenv("DB_PATH", "data/piggybank.db")
+DB_PATH = os.getenv("DB_PATH", "/data/piggybank.db")
 ADMIN_IDS = {int(x) for x in re.split(r"[,\s]+", os.getenv("ADMIN_IDS", "")) if x.isdigit()}
 
 _h, _m = (int(x) for x in REMIND_TIME.strip().replace(".", ":").split(":"))  # «19:00», «19.00», «9:05»

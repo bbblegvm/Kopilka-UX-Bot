@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 from datetime import date, datetime, time as dtime, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -69,6 +70,42 @@ GREETING = "Привет! Я крутой маскот, который помо�
 
 log = logging.getLogger("piggy")
 router = Router()
+
+# ---------------------------------------------------------------- журналы
+LOG_DIR = Path(os.getenv("LOG_DIR") or Path(DB_PATH).parent)  # по умолчанию рядом с базой (папка data)
+ACTIONS = logging.getLogger("piggy.actions")  # журнал действий пользователей -> logs/actions.log
+NAMES: dict[int, str] = {}  # user_id -> @username (для читаемости журнала)
+LAST_NOTIFY: dict[int, tuple[datetime, str]] = {}  # неотвеченные уведомления: user_id -> (когда, вариант)
+
+
+def setup_logging() -> None:
+    """bot.log - всё, что пишет бот; actions.log - только действия пользователей. Время по TZ_NAME."""
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    fmt.converter = lambda ts: datetime.fromtimestamp(ts, TZ).timetuple()
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    console = logging.StreamHandler()
+    console.setFormatter(fmt)
+    root.addHandler(console)
+    for logger, name in ((root, "bot.log"), (ACTIONS, "actions.log")):
+        handler = RotatingFileHandler(LOG_DIR / name, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
+        handler.setFormatter(fmt)
+        logger.addHandler(handler)
+
+
+def act(user_id: int, event: str, **kw) -> None:
+    """Строка в журнале действий: кто (id и @ник), когда (время строки) и что сделал."""
+    extra = " ".join(f"{k}={v!r}" if isinstance(v, str) else f"{k}={v}" for k, v in kw.items())
+    ACTIONS.info("user=%s @%s | %s %s", user_id, NAMES.get(user_id, "-"), event, extra.strip())
+
+
+def resolve_notification(user_id: int, outcome: str) -> None:
+    """Реакция на ежедневное уведомление: topup (пополнил) / declined (отказался) / ignored (не ответил)."""
+    item = LAST_NOTIFY.pop(user_id, None)
+    if item:
+        sent_at, variant = item
+        act(user_id, f"notification_{outcome}", variant=variant, after_min=int((now() - sent_at).total_seconds() // 60))
 
 
 # ---------------------------------------------------------------- база данных
@@ -206,14 +243,49 @@ def fmt_date(d: date | str) -> str:
     return d.strftime("%d.%m.%Y")
 
 
-def parse_amount(text: str) -> int | None:
-    t = re.sub(r"[\s_]", "", text).replace(",", ".")
-    t = re.sub(r"[^\d.]", "", t)
+def amount_value(text: str) -> float | None:
+    """Число из текста: '50000', '50 000', '50.000', '50 тысяч рублей', '50к', '1,5 млн'. None - числа нет."""
+    m = re.search(r"(\d[\d\s_]*(?:[.,]\d+)?)\s*([^\d\s]*)", text.lower())
+    if not m:
+        return None
+    digits = re.sub(r"[\s_]", "", m.group(1))
+    if re.fullmatch(r"\d{1,3}([.,]\d{3})+", digits):  # 50.000 или 1,500 - разделители тысяч
+        digits = re.sub(r"[.,]", "", digits)
     try:
-        v = int(float(t))
+        value = float(digits.replace(",", "."))
     except ValueError:
         return None
+    word = m.group(2).strip(".")
+    if word.startswith("тыс") or word in ("к", "k"):
+        value *= 1_000
+    elif word.startswith(("млн", "милл")) or word in ("м", "m"):
+        value *= 1_000_000
+    return value
+
+
+def parse_amount(text: str) -> int | None:
+    value = amount_value(text)
+    if value is None:
+        return None
+    v = int(round(value))
     return v if 0 < v <= 1_000_000_000 else None
+
+
+def amount_hint(text: str) -> str:
+    """Что ответить, если сумма не подошла."""
+    value = amount_value(text)
+    if value is not None and value <= 0:
+        return "Сумма должна быть больше нуля 🙂 Напиши её числом, например: 500"
+    if value is not None and value > 1_000_000_000:
+        return "Слишком большая сумма 🙂 Напиши её числом, например: 50000"
+    return "Не разобрал сумму 🤔 Напиши её числом, например: 500 или 50000"
+
+
+ZERO_TOPUP_TEXT = (
+    "Ноль рублей в копилку не добавишь 🙂\n"
+    "Если сегодня отложить не получилось, нажми кнопку ниже. "
+    "А если получилось, напиши сумму больше нуля числом, например: 500."
+)
 
 
 def parse_term(text: str) -> int | None:
@@ -392,17 +464,69 @@ class TopUp(StatesGroup):
 # которому нужны уже введённые название и сумма).
 @router.callback_query.outer_middleware()
 async def reset_state(handler, event, data):
+    if event.from_user:
+        NAMES[event.from_user.id] = event.from_user.username or event.from_user.first_name or "-"
+        act(event.from_user.id, "button", data=event.data)
     state = data.get("state")
     if state and not (event.data or "").startswith("term:"):
         await state.clear()
     return await handler(event, data)
 
 
-# ---------------------------------------------------------------- старт и команды
+@router.message.outer_middleware()
+async def log_message(handler, event, data):
+    u = event.from_user
+    if u:
+        NAMES[u.id] = u.username or u.first_name or "-"
+        state = data.get("state")
+        current = await state.get_state() if state else None
+        act(u.id, "message", text=(event.text or event.caption or "<не текст>")[:200], state=current or "-")
+    return await handler(event, data)
+
+
+# ---------------------------------------------------------------- старт, обучение и команды
+TUT1 = (
+    GREETING + "\n\nЯ помогу накопить на мечту: ты называешь цель, сумму и срок, "
+    "а я считаю, сколько откладывать каждый день, и напоминаю об этом."
+)
+TUT2 = (
+    "📖 <b>Как это работает</b>\n\n"
+    "1. Ты называешь цель, сумму и срок.\n"
+    "2. Я считаю, сколько откладывать в день.\n"
+    "3. Каждый день напоминаю о пополнении.\n"
+    "4. Отложил деньги — нажми «Пополнить копилку» и напиши сумму числом.\n\n"
+    "⚠️ Бот не списывает и не хранит деньги. Ты откладываешь их сам (в копилку, на счёт, куда удобно), "
+    "а здесь только отмечаешь, сколько отложил."
+)
+TUT3 = (
+    "🪙 <b>Монеты и маскот</b>\n\n"
+    f"За пополнение ты получаешь монеты (раз в день, {COINS_PER_TOPUP} штук). "
+    "Монеты — это игровая валюта: не настоящие деньги, их нельзя вывести или обменять.\n\n"
+    "На монеты в магазине можно купить маскоту аксессуары: бантик, шапочку, очки. "
+    "Чем регулярнее копишь, тем больше у него нарядов 🎀"
+)
+
+
 @router.message(CommandStart())
 async def cmd_start(m: Message, state: FSMContext):
     await state.clear()
+    u = ensure_user(m.from_user.id, m.chat.id)
+    if last_goal(m.from_user.id) is None:  # новичок: короткое обучение
+        await send_mascot(
+            m, u["equipped"], TUT1, kb_of([("👉 Как это работает", "tut:2")], [("⏭ Пропустить", "new")])
+        )
+        return
     await show_menu(m, m.from_user.id, m.chat.id)
+
+
+@router.callback_query(F.data.startswith("tut:"))
+async def cb_tutorial(cb: CallbackQuery):
+    await cb.answer()
+    await drop_buttons(cb)
+    if cb.data == "tut:2":
+        await cb.message.answer(TUT2, reply_markup=kb_of([("Дальше ➡️", "tut:3")]))
+    else:
+        await cb.message.answer(TUT3, reply_markup=kb_of(BTN_ADD))
 
 
 @router.message(Command("new"))
@@ -482,14 +606,14 @@ async def got_name(m: Message, state: FSMContext):
         return
     await state.update_data(name=name)
     await state.set_state(NewGoal.target)
-    await m.answer("Отлично! Сколько денег тебе нужно?")
+    await m.answer("Отлично! Сколько денег тебе нужно? Напиши сумму числом, например: 50000")
 
 
 @router.message(NewGoal.target, F.text)
 async def got_target(m: Message, state: FSMContext):
     amount = parse_amount(m.text)
     if amount is None:
-        await m.answer("Не разобрал сумму 🤔 Напиши число, например: 45000")
+        await m.answer(amount_hint(m.text))
         return
     data = await state.update_data(target=amount)
     await state.set_state(NewGoal.term)
@@ -509,6 +633,7 @@ async def finish_goal(msg: Message, user_id: int, chat_id: int, data: dict, days
         (user_id, data["name"], data["target"], deadline.isoformat(), now().isoformat()),
     )
     daily = math.ceil(data["target"] / days)
+    act(user_id, "goal_created", name=data["name"], target=data["target"], days=days, daily=daily)
     await show_menu(
         msg,
         user_id,
@@ -556,7 +681,8 @@ async def cb_topup(cb: CallbackQuery, state: FSMContext):
     daily = plan_for(g)["daily"]
     await cb.message.answer(
         "Сколько денег ты отложил? 💰\n"
-        "Нажми на сумму по плану или выбери «Другая сумма».",
+        "Нажми на сумму по плану или выбери «Другая сумма» и напиши её числом, например: 500.\n"
+        "Бот не списывает деньги: ты откладываешь их сам, а здесь отмечаешь сумму.",
         reply_markup=kb_of([(f"💰 {money(daily)}", f"amt:{daily}"), ("✏️ Другая сумма", "amt:other")]),
     )
 
@@ -571,7 +697,12 @@ async def cb_amount(cb: CallbackQuery, state: FSMContext):
             await cb.message.answer("Активной цели нет. Давай добавим новую!", reply_markup=KB_ADD)
             return
         await state.set_state(TopUp.amount)
-        await cb.message.answer("Введи сумму, которую ты отложил ✍️")
+        await cb.message.answer("Введи сумму числом, например: 500 ✍️")
+        return
+    if int(value) <= 0:
+        act(cb.from_user.id, "topup_zero", source="button")
+        await state.set_state(TopUp.amount)
+        await cb.message.answer(ZERO_TOPUP_TEXT, reply_markup=kb_of([("😔 Сегодня не получилось", "later")], BTN_BACK))
         return
     await apply_topup(cb.message, cb.from_user.id, cb.message.chat.id, int(value))
 
@@ -580,8 +711,13 @@ async def cb_amount(cb: CallbackQuery, state: FSMContext):
 async def got_topup(m: Message, state: FSMContext):
     amount = parse_amount(m.text)
     if amount is None:
-        await m.answer("Не разобрал сумму 🤔 Напиши число, например: 500")
-        return
+        value = amount_value(m.text)
+        if value is not None and value <= 0:  # «0» - не ошибка разбора, а осознанный отказ: даём выход
+            act(m.from_user.id, "topup_zero", source="text")
+            await m.answer(ZERO_TOPUP_TEXT, reply_markup=kb_of([("😔 Сегодня не получилось", "later")], BTN_BACK))
+        else:
+            await m.answer(amount_hint(m.text))
+        return  # состояние сохраняем: можно сразу написать нормальную сумму
     await state.clear()
     await apply_topup(m, m.from_user.id, m.chat.id, amount)
 
@@ -612,12 +748,14 @@ async def apply_topup(m: Message, user_id: int, chat_id: int, amount: int) -> No
         text += f"\nЗа пополнение ты получаешь {coins_word(COINS_PER_TOPUP)}! 🪙"
         if not u["intro_seen"]:
             ex("UPDATE users SET intro_seen=1 WHERE user_id=?", (user_id,))
-            text += "\n\nМонеты можно потратить в магазине на одежду и аксессуары для маскота 🛍"
+            text += "\n\nМонеты — игровая валюта: на них в магазине можно купить маскоту одежду и аксессуары 🛍"
     else:
         text += "\nМонеты за сегодня ты уже получил, новые будут за пополнение завтра 🪙"
     if done:
         text += f"\n\n🏆 Цель «{html.escape(g['name'])}» достигнута! Ты молодец!"
 
+    resolve_notification(user_id, "topup")
+    act(user_id, "topup", amount=amount, saved=saved, target=g["target"], coins_awarded=COINS_PER_TOPUP if first_today else 0, done=done)
     rows = [[("📊 Прогресс", "progress"), ("🛍 Магазин", "shop")]]
     if done:
         rows.append(BTN_ADD)
@@ -642,6 +780,7 @@ async def cb_progress(cb: CallbackQuery):
 @router.callback_query(F.data == "later")
 async def cb_later(cb: CallbackQuery):
     """«Пока не хочу» в уведомлении: маскот расстраивается, но оставляет путь к пополнению."""
+    resolve_notification(cb.from_user.id, "declined")
     await cb.answer()
     await drop_buttons(cb)
     u = ensure_user(cb.from_user.id, cb.message.chat.id)
@@ -657,7 +796,7 @@ async def cb_later(cb: CallbackQuery):
 # ---------------------------------------------------------------- магазин и маскот
 async def show_shop(msg: Message, u: sqlite3.Row) -> None:
     owned = owned_items(u["user_id"])
-    lines = ["🛍 <b>Магазин</b>\nВыбери, что хочешь купить:"]
+    lines = ["🛍 <b>Магазин</b>\nМонеты — игровая валюта, их дают за пополнения копилки.\nВыбери, что хочешь купить:"]
     rows = []
     for key, (name, price, _) in SHOP.items():
         if key in owned:
@@ -693,11 +832,13 @@ async def cb_buy(cb: CallbackQuery):
 
     if key in owned_items(uid):  # уже куплено — просто надеваем
         ex("UPDATE users SET equipped=? WHERE user_id=?", (key, uid))
+        act(uid, "equip", item=key)
         await send_mascot(cb.message, key, f"Надел: {name}! Вот как маскот выглядит сейчас. ✨", after)
         return
 
     # атомарное списание: не уйдём в минус даже при двойном нажатии
     if ex("UPDATE users SET coins=coins-? WHERE user_id=? AND coins>=?", (price, uid, price)) == 0:
+        act(uid, "purchase_failed", item=key, price=price, coins=u["coins"])
         await cb.message.answer(
             f"Пока не хватает монет: нужно {price}, а у тебя {u['coins']}.\n"
             f"Их можно получить за новые пополнения копилки.",
@@ -707,6 +848,7 @@ async def cb_buy(cb: CallbackQuery):
     ex("INSERT OR IGNORE INTO owned(user_id, item) VALUES(?,?)", (uid, key))
     ex("UPDATE users SET equipped=? WHERE user_id=?", (key, uid))
     balance = q("SELECT coins FROM users WHERE user_id=?", (uid,))[0]["coins"]
+    act(uid, "purchase", item=key, price=price, balance=balance)
     await send_mascot(
         cb.message,
         key,
@@ -794,6 +936,16 @@ async def adm_notifystatus(m: Message):
     await m.answer("\n".join(lines))
 
 
+@router.message(Command("logs"), IsAdmin())
+async def adm_logs(m: Message):
+    """Прислать журнал действий пользователей (кто, когда, что нажал)."""
+    path = LOG_DIR / "actions.log"
+    if not path.exists() or path.stat().st_size == 0:
+        await m.answer("🧪 Журнал пока пуст.")
+        return
+    await m.answer_document(FSInputFile(path), caption="🧪 Журнал действий: время, пользователь, событие")
+
+
 @router.message(Command("nextday"), IsAdmin())
 async def adm_nextday(m: Message):
     """Притвориться, что наступил следующий день: сегодняшние пополнения становятся вчерашними."""
@@ -870,6 +1022,9 @@ async def tick(bot: Bot) -> None:
     """Раз в 30 секунд. Уведомление уходит только в окне [REMIND_TIME; REMIND_TIME + REMIND_WINDOW_MIN)
     и не чаще раза в день на пользователя."""
     n = now()
+    for uid, (sent_at, _variant) in list(LAST_NOTIFY.items()):  # уведомление без реакции больше 20 часов
+        if n - sent_at > timedelta(hours=20):
+            resolve_notification(uid, "ignored")
     start = datetime.combine(n.date(), REMIND_AT, tzinfo=TZ)
     if not (start <= n < start + timedelta(minutes=REMIND_WINDOW_MIN)):
         return
@@ -889,6 +1044,9 @@ async def tick(bot: Bot) -> None:
             await bot.send_message(u["chat_id"], notification_text(u, g), reply_markup=kb_notify())
             ex("UPDATE users SET last_notified=? WHERE user_id=?", (day, u["user_id"]))
             log.info("Уведомление user=%s отправлено", u["user_id"])
+            variant = "coins" if u["intro_seen"] else "plain"
+            LAST_NOTIFY[u["user_id"]] = (n, variant)
+            act(u["user_id"], "notification_sent", variant=variant)
         except TelegramForbiddenError:  # пользователь заблокировал бота
             ex("UPDATE users SET blocked=1 WHERE user_id=?", (u["user_id"],))
         except Exception:
@@ -906,7 +1064,7 @@ async def scheduler(bot: Bot) -> None:
 
 # ---------------------------------------------------------------- запуск
 async def main() -> None:
-    logging.basicConfig(level=logging.INFO)
+    setup_logging()
     if not TOKEN:
         raise SystemExit("Задай BOT_TOKEN (см. .env.example)")
     init_db()
